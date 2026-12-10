@@ -3,7 +3,7 @@
 // El secreto con el que se firman las claves se crea aquí la primera vez y queda cifrado con el PIN.
 // Nada sale del teléfono, salvo el respaldo (también cifrado con el PIN) cuando lo guardas.
 
-const VERSION = "1.0.0";
+const VERSION = "1.2.0";
 const ALMACEN = "kgl_datos";
 const INTENTOS = "kgl_intentos";
 const CUPO_BASE = 5;
@@ -99,10 +99,10 @@ async function leerCodigo(texto) {
   return { bytes: b, texto: agrupar(t, 4) };
 }
 
-async function hacerClave(codigo, vence, cupo, liberar = []) {
+async function hacerClave(codigo, vence, cupo, liberar = [], dueno = false) {
   const cod = (await leerCodigo(codigo)).bytes;
   const p = new Uint8Array(18 + 5 * liberar.length);
-  p[0] = 1;
+  p[0] = dueno ? 2 : 1;   // 2 = clave de dueño: corta, sin límite de empresas, no reemplaza la del cliente
   p.set(cod, 1);
   const v = vence ? diasDesdeBase(vence) : 0;
   p[11] = v >> 8; p[12] = v & 255;
@@ -163,6 +163,7 @@ function pantalla(titulo, cuerpo, { atras = null, tabs = true, tab = "" } = {}) 
 // ------------------------------------------------------------------ estado de un equipo
 function cupoTotal(eq) { return eq.sinVenc ? 0 : CUPO_BASE + (eq.extras || 0); }
 function estadoEquipo(eq) {
+  if (eq.cancelado) return { clase: "rojo", texto: "Cancelado", vigente: false, dias: null };
   if (eq.sinVenc) return { clase: "verde", texto: "Sin vencimiento", vigente: true, dias: Infinity };
   if (!eq.vence) return { clase: "gris", texto: "Sin clave", vigente: false, dias: null };
   const d = diasEntre(hoy(), eq.vence);
@@ -272,17 +273,23 @@ function pantallaClientes() {
   const orden = [...S.clientes].sort((a, b) => a.nombre.localeCompare(b.nombre, "es"));
   pantalla("Clientes", `
     ${S.cambios ? `<div class="aviso ambar fila"><span class="crece">Tienes cambios sin respaldo.</span><button class="btn chico" id="resp">Guardar respaldo</button></div>` : ""}
+    ${S.cancelPendiente ? `<div class="aviso rojo fila"><span class="crece">La lista de cancelados cambió y falta subirla a GitHub.</span><button class="btn chico" id="can-bajar">Descargar</button></div>` : ""}
     ${alerta.length ? `<div class="seccion">Por vencer y vencidos</div><div class="tarjeta" style="border-color:#fecdca"><ul class="lista">
       ${alerta.map(({ c, e }) => { const est = estadoEquipo(e); return `<li class="toca" data-e="${c.id}/${e.id}"><div class="crece">
         <div class="titulo">${esc(c.nombre)}</div><div class="muted peq">${esc(e.nombre)}</div></div><span class="chip ${est.clase}">${esc(est.texto)}</span></li>`; }).join("")}
       </ul></div>` : ""}
+    <div class="tarjeta fila"><div class="crece"><div class="titulo">Entrar yo en un computador</div>
+      <div class="muted peq">Clave de dueño: hoy, 7 o 30 días${(S.entradas || []).length ? ` · <a href="#/entradas">Mis entradas (${S.entradas.length})</a>` : ""}</div></div>
+      <button class="btn" id="entrar-yo">Entrar</button></div>
     <div class="fila" style="margin:6px 0 10px"><input id="buscar" class="crece" placeholder="Buscar cliente"><button class="btn primario" id="nuevo">+ Cliente</button></div>
     <div class="tarjeta"><ul class="lista" id="lista">${orden.length ? filas(orden) : `<li class="vacio">Todavía no tienes clientes.</li>`}</ul></div>`,
   { tab: "clientes" });
   $$("[data-c]").forEach((li) => (li.onclick = () => (location.hash = "#/c/" + li.dataset.c)));
   $$("[data-e]").forEach((li) => (li.onclick = () => (location.hash = "#/e/" + li.dataset.e)));
   if ($("#resp")) $("#resp").onclick = (ev) => conCarga(ev.target, guardarRespaldo);
+  if ($("#can-bajar")) $("#can-bajar").onclick = (ev) => conCarga(ev.target, descargarCancelados);
   $("#nuevo").onclick = () => dialogoCliente();
+  $("#entrar-yo").onclick = () => dialogoEntrada();
   $("#buscar").oninput = () => {
     const q = $("#buscar").value.trim().toLowerCase();
     const l = orden.filter((c) => !q || c.nombre.toLowerCase().includes(q) || (c.whatsapp || "").includes(q) ||
@@ -396,6 +403,7 @@ function pantallaEquipo(cid, eid) {
         <button class="btn" id="trasladar">Cambió de computador</button>
         <button class="btn" id="editar">Editar</button>
       </div>
+      <button class="btn ${e.cancelado ? "" : "peligro"} bloque" id="cancelar">${e.cancelado ? "Reactivar computador" : "Cancelar computador"}</button>
     </div>
     <div class="seccion">Claves generadas</div>
     <div class="tarjeta"><ul class="lista">${e.claves.length ? [...e.claves].reverse().map((k, i) => `<li class="toca" data-k="${e.claves.length - 1 - i}">
@@ -409,10 +417,25 @@ function pantallaEquipo(cid, eid) {
   $("#liberar").onclick = () => dialogoLiberar(c, e);
   $("#trasladar").onclick = () => dialogoTrasladar(c, e);
   $("#editar").onclick = () => dialogoEquipo(c, e);
+  $("#cancelar").onclick = (ev) => conCarga(ev.target, async () => {
+    if (e.cancelado) {
+      if (!confirm(`¿Reactivar ${e.nombre}? Vuelve a funcionar con su clave cuando KontaGo lea la lista nueva.`)) return;
+      quitarCancelado(e.codigo);
+      e.cancelado = false;
+    } else {
+      if (!confirm(`¿Cancelar ${e.nombre}? Cuando KontaGo lea la lista nueva (con internet), ese computador queda en solo consulta aunque su clave no se haya vencido.`)) return;
+      ponerCancelado(e.codigo, c.nombre, e.nombre, "Cancelado");
+      e.cancelado = true;
+    }
+    await guardar();
+    ruta();
+    avisoSubirCancelados();
+  });
   $$("[data-k]").forEach((li) => (li.onclick = () => pantallaResultado(c, e, e.claves[Number(li.dataset.k)], false)));
 }
 
 async function emitir(c, e, { motivo, vence, sinVenc, liberar = [], codigo = null }) {
+  if (e.cancelado && !codigo) throw new Error("Este computador está cancelado. Reactívalo primero.");
   const cod = codigo || e.codigo;
   const clave = await hacerClave(cod, sinVenc ? null : vence, sinVenc ? 0 : CUPO_BASE + (e.extras || 0), liberar);
   const k = { fecha: hoy(), vence: sinVenc ? null : vence, sinVenc, cupo: sinVenc ? 0 : CUPO_BASE + (e.extras || 0), clave, motivo, codigo: cod };
@@ -464,7 +487,7 @@ function dialogoRenovar(c, e) {
       if (codigo === e.codigo) codigo = null;
     }
     const k = await emitir(c, e, { motivo: e.vence || e.sinVenc ? "Renovación" : "Primera clave", vence, sinVenc, codigo });
-    if (codigo) { e.traslados.push({ fecha: hoy(), de: e.codigo, a: codigo }); e.codigo = codigo; k.motivo += " (computador nuevo)"; }
+    if (codigo) { e.traslados.push({ fecha: hoy(), de: e.codigo, a: codigo }); e.codigo = codigo; e.cancelado = false; k.motivo += " (computador nuevo)"; }
     e.sinVenc = sinVenc;
     e.vence = sinVenc ? null : vence;
     if (valor) c.pagos.push({ id: nuevoId(), fecha: hoy(), equipoId: e.id, concepto: sinVenc ? "Licencia sin vencimiento" : modo === "meses" ? `Mensualidad · ${meses} mes${meses === 1 ? "" : "es"}` : `Licencia hasta ${fecha(vence)}`, meses: modo === "meses" ? meses : null, valor });
@@ -526,6 +549,7 @@ function dialogoTrasladar(c, e) {
     <p class="muted" style="margin-top:0">La licencia pasa al computador nuevo con la misma fecha (${e.sinVenc ? "sin vencimiento" : "hasta " + fecha(e.vence)}), sin costo.</p>
     <div class="campo"><label>Código del computador nuevo</label><input id="tc" class="codigo" autocapitalize="characters" placeholder="ABCD-EFGH-JKLM-NPQR"></div>
     <div class="campo"><label>Nombre del equipo (opcional)</label><input id="tn" value="${esc(e.nombre)}"></div>
+    <label class="fila" style="margin-bottom:12px"><input type="checkbox" id="tcan" checked style="width:auto"> <span>Cancelar el computador viejo (se apaga cuando tenga internet)</span></label>
     <div class="botones dos"><button class="btn" id="tx">Cancelar</button><button class="btn primario" id="tg">Generar clave</button></div>`);
   $("#tx").onclick = cerrarHoja;
   $("#tg").onclick = (ev) => conCarga(ev.target, async () => {
@@ -533,6 +557,8 @@ function dialogoTrasladar(c, e) {
     if (cod === e.codigo) throw new Error("Es el mismo código de ahora.");
     const k = await emitir(c, e, { motivo: "Cambio de computador", vence: e.vence, sinVenc: e.sinVenc, codigo: cod });
     e.traslados.push({ fecha: hoy(), de: e.codigo, a: cod });
+    const cancelarViejo = $("#tcan").checked;
+    if (cancelarViejo) ponerCancelado(e.codigo, c.nombre, e.nombre, "Computador viejo (traslado)");
     e.codigo = cod;
     e.nombre = $("#tn").value.trim() || e.nombre;
     await guardar();
@@ -572,6 +598,142 @@ function pantallaResultado(c, e, k, nueva) {
   $("#ok").onclick = () => { cerrarHoja(); ruta(); };
 }
 
+// ------------------------------------------------------------------ clave de dueño
+function dialogoEntrada(codigo = "", lugar = "") {
+  let dias = 1;
+  hoja(`<h2>Entrar yo en un computador</h2>
+    <p class="muted" style="margin-top:0">Clave solo para ti: sin límite de empresas y no reemplaza la licencia del cliente. Al vencerse, el computador vuelve a lo que tenía.</p>
+    <div class="campo"><label>Código del computador (lo muestra KontaGo)</label><input id="dc" class="codigo" autocapitalize="characters" value="${esc(codigo)}" placeholder="ABCD-EFGH-JKLM-NPQR"></div>
+    <div class="campo"><label>¿Dónde es? (opcional)</label><input id="dl" value="${esc(lugar)}" placeholder="Ej. Oficina de Comercializadora X"></div>
+    <div class="opciones" id="dops"><button data-d="1" class="on">Solo hoy</button><button data-d="7">7 días</button><button data-d="30">30 días</button></div>
+    <div class="muted" id="dhasta" style="margin-bottom:12px"></div>
+    <div class="botones dos"><button class="btn" id="dx">Cancelar</button><button class="btn primario" id="dg">Generar clave</button></div>`);
+  const vence = () => { const [y, m, d] = hoy().split("-").map(Number); const f = new Date(Date.UTC(y, m - 1, d + dias - 1)); return f.toISOString().slice(0, 10); };
+  const pintar = () => {
+    $$("#dops button").forEach((b) => b.classList.toggle("on", Number(b.dataset.d) === dias));
+    $("#dhasta").textContent = `Sirve hasta el ${fecha(vence())}.`;
+  };
+  $$("#dops button").forEach((b) => (b.onclick = () => { dias = Number(b.dataset.d); pintar(); }));
+  pintar();
+  $("#dx").onclick = cerrarHoja;
+  $("#dg").onclick = (ev) => conCarga(ev.target, async () => {
+    const cod = (await leerCodigo($("#dc").value)).texto;
+    const k = { id: nuevoId(), fecha: hoy(), codigo: cod, lugar: $("#dl").value.trim(), vence: vence(), dias };
+    k.clave = await hacerClave(cod, k.vence, 0, [], true);
+    S.entradas = S.entradas || [];
+    S.entradas.push(k);
+    await guardar();
+    cerrarHoja();
+    resultadoEntrada(k);
+  });
+}
+
+function resultadoEntrada(k) {
+  hoja(`<h2>Clave de dueño</h2>
+    <ul class="lista">
+      ${k.lugar ? `<li><span class="crece muted">Lugar</span><b>${esc(k.lugar)}</b></li>` : ""}
+      <li><span class="crece muted">Código</span><span class="codigo">${esc(k.codigo)}</span></li>
+      <li><span class="crece muted">Sirve hasta</span><b>${fecha(k.vence)}</b></li>
+    </ul>
+    <div class="clave" style="margin:10px 0">${esc(k.clave)}</div>
+    <div class="botones"><button class="btn primario bloque" id="cp">Copiar clave</button>
+      <button class="btn bloque" id="otra">Otra clave para este computador</button>
+      <button class="btn bloque" id="ok">Listo</button></div>`);
+  $("#cp").onclick = () => copiar(k.clave, "Clave copiada");
+  $("#otra").onclick = () => dialogoEntrada(k.codigo, k.lugar);
+  $("#ok").onclick = () => { cerrarHoja(); ruta(); };
+}
+
+function pantallaEntradas() {
+  const lista = [...(S.entradas || [])].reverse();
+  const h = hoy();
+  pantalla("Mis entradas", `
+    <button class="btn primario bloque" id="nueva" style="margin-bottom:12px">Entrar yo en un computador</button>
+    <div class="tarjeta"><ul class="lista">${lista.length ? lista.map((k) => `<li class="toca" data-k="${k.id}"><div class="crece">
+      <div class="titulo">${esc(k.lugar || "Computador")}</div><div class="muted peq codigo">${esc(k.codigo)}</div></div>
+      <span class="chip ${k.vence >= h ? "verde" : "gris"}">${k.vence >= h ? "Hasta " + fecha(k.vence) : "Vencida"}</span></li>`).join("")
+      : `<li class="vacio">Todavía no has entrado en ningún computador.</li>`}</ul></div>`, { atras: "#/", tab: "clientes" });
+  $("#nueva").onclick = () => dialogoEntrada();
+  $$("[data-k]").forEach((li) => (li.onclick = () => resultadoEntrada(S.entradas.find((x) => x.id === li.dataset.k))));
+}
+
+// ------------------------------------------------------------------ lista de cancelados
+function ponerCancelado(codigo, cliente, equipo, motivo) {
+  S.cancelados = (S.cancelados || []).filter((x) => x.codigo !== codigo);
+  S.cancelados.push({ codigo, cliente, equipo, motivo, fecha: hoy() });
+  S.cancelPendiente = true;
+}
+function quitarCancelado(codigo) {
+  S.cancelados = (S.cancelados || []).filter((x) => x.codigo !== codigo);
+  S.cancelPendiente = true;
+}
+function avisoSubirCancelados() {
+  hoja(`<h2>Falta subir la lista</h2>
+    <p class="muted" style="margin-top:0">Para que KontaGo se entere, descarga el archivo de cancelados y súbelo a tu GitHub (Add file → Upload files → Commit changes).</p>
+    <div class="botones"><button class="btn primario bloque" id="cb">Descargar archivo</button><button class="btn bloque" id="cl">Después</button></div>`);
+  $("#cb").onclick = (ev) => conCarga(ev.target, async () => { await descargarCancelados(); cerrarHoja(); });
+  $("#cl").onclick = cerrarHoja;
+}
+function bajarArchivo(datos, nombre, tipo) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([datos], { type: tipo }));
+  a.download = nombre;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 5000);
+}
+async function descargarCancelados() {
+  const ahora = new Date();
+  const p2 = (n) => String(n).padStart(2, "0");
+  const marca = `${hoy()}T${p2(ahora.getHours())}:${p2(ahora.getMinutes())}:${p2(ahora.getSeconds())}`;
+  const datos = JSON.stringify({ fecha: marca, codigos: (S.cancelados || []).map((x) => x.codigo) });
+  const firma = await Ed.firmar(deB64(S.semilla), new TextEncoder().encode("KONTAGO-CAN1" + datos));
+  const nombre = `kontago-cancelados-${marca.replace(/[-:T]/g, "")}.json`;
+  bajarArchivo(JSON.stringify({ tipo: "kontago-cancelados", datos, firma: b32(firma) }), nombre, "application/json");
+  S.cancelPendiente = false;
+  await guardar();
+  tostada(`Descargado ${nombre}. Súbelo a GitHub.`);
+  if (location.hash === "#/ajustes" || location.hash === "#/" || !location.hash) ruta();
+}
+
+// ------------------------------------------------------------------ firmar actualizaciones
+function firmarActualizacion() {
+  const inp = document.createElement("input");
+  inp.type = "file";
+  inp.accept = ".zip,application/zip";
+  inp.onchange = async () => {
+    const f = inp.files[0];
+    if (!f) return;
+    const m = f.name.match(/(\d+\.\d+\.\d+)/);
+    hoja(`<h2>Firmar actualización</h2>
+      <p class="muted" style="margin-top:0">Archivo: <b>${esc(f.name)}</b></p>
+      <div class="campo"><label>Versión (revisa que coincida con el nombre del zip)</label><input id="fv" value="${esc(m ? m[1] : "")}" inputmode="decimal" placeholder="1.0.3"></div>
+      <div class="botones dos"><button class="btn" id="fx">Cancelar</button><button class="btn primario" id="fg">Firmar</button></div>`);
+    $("#fx").onclick = cerrarHoja;
+    $("#fg").onclick = (ev) => conCarga(ev.target, async () => {
+      const version = $("#fv").value.trim();
+      if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error("Escribe la versión así: 1.0.3");
+      const zip = new Uint8Array(await f.arrayBuffer());
+      if (zip[0] !== 0x50 || zip[1] !== 0x4b) throw new Error("Ese archivo no es un zip.");
+      const sha = [...new Uint8Array(await crypto.subtle.digest("SHA-256", zip))].map((b) => b.toString(16).padStart(2, "0")).join("");
+      const meta = new TextEncoder().encode(JSON.stringify({ v: 1, version, sha256: sha, fecha: hoy() }));
+      const firma = await Ed.firmar(deB64(S.semilla), Ed.unir(new TextEncoder().encode("KONTAGO-UPD1"), meta));
+      const largo = new Uint8Array([(meta.length >>> 24) & 255, (meta.length >>> 16) & 255, (meta.length >>> 8) & 255, meta.length & 255]);
+      const paquete = Ed.unir(new TextEncoder().encode("KGUP1\n"), largo, meta, firma, zip);
+      const nombre = `kontago-${version}.kgup`;
+      bajarArchivo(paquete, nombre, "application/octet-stream");
+      hoja(`<h2>Actualización firmada</h2>
+        <div class="aviso verde">Se descargó <b>${esc(nombre)}</b>.</div>
+        <p class="muted">Súbelo a tu GitHub: <b>Add file → Upload files</b>, escoge ese archivo y <b>Commit changes</b>. En unos minutos cada KontaGo con internet avisará la actualización.</p>
+        <p class="muted peq">Para un computador sin internet, pásale ese mismo archivo y lo carga en «Actualizar KontaGo».</p>
+        <div class="botones"><button class="btn bloque" id="otra">Descargar otra vez</button><button class="btn primario bloque" id="ok">Listo</button></div>`);
+      $("#otra").onclick = () => bajarArchivo(paquete, nombre, "application/octet-stream");
+      $("#ok").onclick = cerrarHoja;
+    });
+  };
+  inp.click();
+}
+
 // ------------------------------------------------------------------ pagos
 function pantallaPagos() {
   const todos = [];
@@ -604,6 +766,15 @@ function pantallaAjustes() {
       ${S.cambios ? "<b>Tienes cambios sin respaldo.</b>" : ""} El respaldo va cifrado con tu PIN de ese momento.</p>
       <div class="botones"><button class="btn primario bloque" id="resp">Guardar respaldo</button>
       <button class="btn bloque" id="rest">Restaurar un respaldo</button></div></div>
+    <div class="tarjeta"><h2>Actualizaciones de KontaGo</h2>
+      <p class="muted">Escoge el zip de la actualización (KontaGo_actualizacion_X.zip). La app lo firma y te da el archivo <b>.kgup</b> para subir a GitHub.</p>
+      <button class="btn primario bloque" id="firmar">Firmar actualización</button></div>
+    <div class="tarjeta"><h2>Computadores cancelados</h2>
+      ${(S.cancelados || []).length ? `<ul class="lista">${S.cancelados.map((x) => `<li><div class="crece"><div class="titulo">${esc(x.cliente)} · ${esc(x.equipo)}</div>
+        <div class="muted peq codigo">${esc(x.codigo)}</div><div class="muted peq">${esc(x.motivo)} · ${fecha(x.fecha)}</div></div>
+        <button class="btn chico" data-reac="${esc(x.codigo)}">Reactivar</button></li>`).join("")}</ul>` : `<p class="muted">No hay computadores cancelados.</p>`}
+      ${S.cancelPendiente ? `<div class="aviso rojo">La lista cambió y falta subirla a GitHub.</div>` : ""}
+      <button class="btn bloque" id="can-bajar">Descargar archivo de cancelados</button></div>
     <div class="tarjeta"><h2>Seguridad</h2><div class="botones">
       <button class="btn bloque" id="pin">Cambiar PIN</button><button class="btn bloque" id="bloquear">Bloquear ahora</button></div></div>
     <p class="muted peq" style="text-align:center">KontaGo Licencias ${VERSION}</p>`, { tab: "ajustes" });
@@ -612,6 +783,17 @@ function pantallaAjustes() {
   $("#rest").onclick = () => elegirRespaldo();
   $("#pin").onclick = () => dialogoPin();
   $("#bloquear").onclick = bloquear;
+  $("#firmar").onclick = () => firmarActualizacion();
+  $("#can-bajar").onclick = (ev) => conCarga(ev.target, descargarCancelados);
+  $$("[data-reac]").forEach((b) => (b.onclick = (ev) => conCarga(ev.target, async () => {
+    const cod = b.dataset.reac;
+    if (!confirm("¿Reactivar este computador?")) return;
+    quitarCancelado(cod);
+    for (const c of S.clientes) for (const e of c.equipos) if (e.codigo === cod) e.cancelado = false;
+    await guardar();
+    ruta();
+    avisoSubirCancelados();
+  })));
 }
 
 async function guardarRespaldo() {
@@ -713,6 +895,7 @@ function ruta() {
   if ((m = h.match(/^#\/c\/([\w]+)$/))) return pantallaCliente(m[1]);
   if ((m = h.match(/^#\/e\/([\w]+)\/([\w]+)$/))) return pantallaEquipo(m[1], m[2]);
   if (h === "#/pagos") return pantallaPagos();
+  if (h === "#/entradas") return pantallaEntradas();
   if (h === "#/ajustes") return pantallaAjustes();
   return pantallaClientes();
 }
